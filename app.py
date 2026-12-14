@@ -13,14 +13,9 @@ app.py — رابط کاربری برنامه Smart Label Cutter (فاز ۱)
 
 import streamlit as st
 
-from pdf_reader import (
-    PdfError,
-    get_all_page_sizes_mm,
-    get_page_count,
-    open_pdf,
-    page_size_mm,
-    render_page_to_png,
-)
+from pdf_reader import PdfError, get_all_page_sizes_mm, get_page_count, open_pdf, page_size_mm
+from label_detector import detect_labels
+from preview import render_page_with_boxes
 
 # ---------------------------------------------------------------------------
 # تنظیمات صفحه و راست‌چین (RTL) کردن رابط کاربری
@@ -61,8 +56,8 @@ st.markdown(
 # ---------------------------------------------------------------------------
 st.title("🏷️ برش‌دهنده هوشمند لیبل دیجی‌کالا")
 st.caption(
-    "فاز ۱: خواندن و نمایش فایل PDF لیبل‌ها. "
-    "تشخیص و برش لیبل‌ها در فازهای بعدی اضافه می‌شود."
+    "فاز ۲: تشخیص خودکار محدودهٔ لیبل‌های PDF و نمایش پیش‌نمایش کادردار. "
+    "برش و خروجی در فازهای بعدی اضافه می‌شود."
 )
 
 # ---------------------------------------------------------------------------
@@ -92,17 +87,24 @@ except Exception:
 
 page_count = get_page_count(document)
 all_sizes = get_all_page_sizes_mm(document)
+labels = detect_labels(document)
+labels_by_page: dict[int, list] = {}
+for label in labels:
+    labels_by_page.setdefault(label.page_index, []).append(label)
+uncertain_labels = [label for label in labels if not label.confident]
 
 st.success(f"فایل «{uploaded_file.name}» با موفقیت خوانده شد.")
 
 # ---------------------------------------------------------------------------
 # اطلاعات کلی فایل: نام، تعداد صفحات و ابعاد همه صفحات
 # ---------------------------------------------------------------------------
-col1, col2 = st.columns(2)
+col1, col2, col3 = st.columns(3)
 with col1:
     st.metric(label="تعداد کل صفحات", value=f"{page_count} صفحه")
 with col2:
-    st.metric(label="نام فایل", value=uploaded_file.name)
+    st.metric(label="تعداد کل لیبل‌های شناسایی‌شده", value=f"{len(labels)} لیبل")
+with col3:
+    st.metric(label="تشخیص‌های نامطمئن", value=f"{len(uncertain_labels)} مورد")
 
 st.subheader("ابعاد صفحات (میلی‌متر)")
 st.table(
@@ -132,11 +134,45 @@ st.write(
     f"صفحه {selected_page_number}: عرض {width_mm} میلی‌متر × ارتفاع {height_mm} میلی‌متر"
 )
 
-page_png = render_page_to_png(page, zoom=2.0)
-st.image(
-    page_png,
-    caption=f"صفحه {selected_page_number} از {page_count}",
-    use_container_width=True,
-)
+page_labels = labels_by_page.get(page_index, [])
+st.write(f"تعداد لیبل‌های شناسایی‌شده در این صفحه: {len(page_labels)} لیبل")
+
+if page_labels:
+    preview_png = render_page_with_boxes(page, page_labels, zoom=2.0)
+    st.image(
+        preview_png,
+        caption=(
+            f"پیش‌نمایش تشخیص — صفحه {selected_page_number} از {page_count}؛ "
+            "کادر قرمز = مطمئن، کادر نارنجی خط‌چین = نامطمئن"
+        ),
+        use_container_width=True,
+    )
+else:
+    st.warning("در این صفحه هیچ لیبلی شناسایی نشد.")
+
+st.subheader("گزارش محدوده‌های تشخیص‌داده‌شده")
+if labels:
+    st.table(
+        [
+            {
+                "شماره کل": label.global_index,
+                "صفحه": label.page_number,
+                "شماره در صفحه": label.index_in_page,
+                "عرض (میلی‌متر)": label.width_mm,
+                "ارتفاع (میلی‌متر)": label.height_mm,
+                "وضعیت": "مطمئن" if label.confident else "نامطمئن",
+                "علت اطمینان کم": "؛ ".join(label.reasons),
+            }
+            for label in labels
+        ]
+    )
+else:
+    st.info("در کل فایل هیچ محدودهٔ لیبلی شناسایی نشد.")
+
+if uncertain_labels:
+    st.warning(
+        f"{len(uncertain_labels)} تشخیص نامطمئن وجود دارد؛ "
+        "این موارد با کادر نارنجی خط‌چین مشخص شده‌اند و نباید بدون بررسی قطعی فرض شوند."
+    )
 
 document.close()
