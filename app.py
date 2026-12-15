@@ -1,11 +1,12 @@
 """
-app.py — رابط کاربری برنامه Smart Label Cutter (فازهای ۱ تا ۳)
+app.py — رابط کاربری برنامه Smart Label Cutter (فازهای ۱ تا ۴)
 
 فاز ۱: خواندن و نمایش PDF
 فاز ۲: تشخیص خودکار محدودهٔ لیبل‌ها
-فاز ۳: ویرایش دستی محدوده‌ها (جابه‌جایی، تغییر اندازه با ماوس/لمس،
-افزودن و حذف، بازنشانی) و تأیید هر صفحه — بدون برش یا خروجی.
-مختصات همیشه در سیستم اصلی PDF و بر حسب Point نگه داشته می‌شوند.
+فاز ۳: ویرایش دستی محدوده‌ها و تأیید هر صفحه
+فاز ۴: برش برداری لیبل‌های تأییدشده و ساخت PDF تک‌ستونه با
+پیش‌نمایش و دانلود. مختصات همیشه در سیستم اصلی PDF و بر حسب
+Point نگه داشته می‌شوند و فایل اصلی هرگز تغییر نمی‌کند.
 """
 
 import base64
@@ -33,6 +34,7 @@ from label_editor import (
     set_rect,
 )
 from label_box_editor import label_box_editor
+from pdf_output import OutputError, OutputSettings, build_single_column_pdf
 
 # ---------------------------------------------------------------------------
 # تنظیمات صفحه و راست‌چین (RTL) کردن رابط کاربری
@@ -73,8 +75,8 @@ st.markdown(
 # ---------------------------------------------------------------------------
 st.title("🏷️ برش‌دهنده هوشمند لیبل دیجی‌کالا")
 st.caption(
-    "فاز ۳: بررسی و ویرایش دستی محدودهٔ لیبل‌ها و تأیید هر صفحه. "
-    "برش و خروجی در فازهای بعدی اضافه می‌شود."
+    "فاز ۴: برش لیبل‌های تأییدشده و ساخت PDF تک‌ستونه. "
+    "ابتدا محدوده‌ها را ویرایش و هر صفحه را تأیید کنید."
 )
 
 # ---------------------------------------------------------------------------
@@ -379,5 +381,111 @@ if working_labels:
     )
 else:
     st.info("در کل فایل هیچ محدودهٔ لیبلی وجود ندارد.")
+
+# ---------------------------------------------------------------------------
+# فاز ۴: برش لیبل‌های تأییدشده و ساخت PDF تک‌ستونه
+# فقط لیبل‌های صفحاتی وارد خروجی می‌شوند که کاربر آن‌ها را تأیید کرده است.
+# ---------------------------------------------------------------------------
+st.subheader("ساخت PDF تک‌ستونه")
+approved_labels = [lb for lb in working_labels if lb.page_index in approved_pages]
+unapproved_pages = [i + 1 for i in range(page_count) if i not in approved_pages]
+
+if approved_labels:
+    st.success(f"{len(approved_labels)} لیبل از صفحات تأییدشده آمادهٔ ساخت خروجی است.")
+else:
+    st.warning(
+        "هنوز هیچ صفحه‌ای تأیید نشده است. برای ساخت خروجی، ابتدا بالای صفحه "
+        "دکمهٔ «تأیید نهایی صفحه» را بزنید."
+    )
+if unapproved_pages:
+    st.caption("صفحات تأییدنشده (وارد خروجی نمی‌شوند): " + "، ".join(str(p) for p in unapproved_pages))
+
+out1, out2 = st.columns(2)
+target_width_mm = out1.number_input(
+    "عرض صفحهٔ خروجی (میلی‌متر)", min_value=10.0, max_value=300.0, value=50.0, step=1.0
+)
+height_mode = out2.selectbox("حالت ارتفاع صفحه:", options=["خودکار (متناسب با هر لیبل)", "ثابت"])
+auto_height = height_mode.startswith("خودکار")
+fixed_height_mm = None
+if not auto_height:
+    fixed_height_mm = out2.number_input(
+        "ارتفاع ثابت صفحه (میلی‌متر)", min_value=10.0, max_value=500.0, value=40.0, step=1.0
+    )
+
+mg1, mg2, mg3, mg4 = st.columns(4)
+margin_left = mg1.number_input("حاشیه چپ (میلی‌متر)", min_value=0.0, value=0.0, step=0.5)
+margin_right = mg2.number_input("حاشیه راست (میلی‌متر)", min_value=0.0, value=0.0, step=0.5)
+margin_top = mg3.number_input("حاشیه بالا (میلی‌متر)", min_value=0.0, value=0.0, step=0.5)
+margin_bottom = mg4.number_input("حاشیه پایین (میلی‌متر)", min_value=0.0, value=0.0, step=0.5)
+extra_padding = st.number_input(
+    "فاصلهٔ اضافی اطراف محدودهٔ برش (میلی‌متر)", min_value=0.0, value=0.0, step=0.5
+)
+output_filename = st.text_input("نام فایل خروجی:", value="digikala_labels_50mm.pdf")
+
+output_settings = OutputSettings(
+    page_width_mm=float(target_width_mm),
+    auto_height=auto_height,
+    page_height_mm=float(fixed_height_mm or 40.0),
+    margin_left_mm=float(margin_left),
+    margin_right_mm=float(margin_right),
+    margin_top_mm=float(margin_top),
+    margin_bottom_mm=float(margin_bottom),
+    extra_padding_mm=float(extra_padding),
+)
+settings_key = (
+    file_key, output_settings.page_width_mm, output_settings.auto_height,
+    output_settings.page_height_mm, output_settings.margin_left_mm,
+    output_settings.margin_right_mm, output_settings.margin_top_mm,
+    output_settings.margin_bottom_mm, output_settings.extra_padding_mm,
+    tuple(sorted(approved_pages)),
+    tuple((lb.label_id, lb.x0, lb.y0, lb.x1, lb.y1) for lb in approved_labels),
+)
+
+if st.button("ساخت پیش‌نمایش خروجی", key="build_output", disabled=not approved_labels):
+    try:
+        st.session_state["output_pdf_bytes"] = build_single_column_pdf(
+            document, approved_labels, output_settings
+        )
+        st.session_state["output_settings_key"] = settings_key
+        st.rerun()
+    except OutputError as exc:
+        st.error(f"خطا در ساخت خروجی: {exc}")
+
+output_bytes = st.session_state.get("output_pdf_bytes")
+if output_bytes and st.session_state.get("output_settings_key") == settings_key:
+    import pymupdf as _fitz
+
+    out_doc = _fitz.open(stream=output_bytes, filetype="pdf")
+    st.write(f"تعداد صفحات خروجی: {out_doc.page_count} صفحه (هر لیبل در یک صفحه)")
+    if out_doc.page_count:
+        out_page_number = st.selectbox(
+            "صفحهٔ خروجی برای پیش‌نمایش:",
+            options=list(range(1, out_doc.page_count + 1)),
+            format_func=lambda n: f"صفحهٔ خروجی {n} از {out_doc.page_count}",
+            key="output_page_picker",
+        )
+        out_page = out_doc.load_page(out_page_number - 1)
+        st.image(
+            render_page_to_png(out_page, zoom=3.0),
+            caption=(
+                f"پیش‌نمایش لیبل {out_page_number} — "
+                f"{out_page.rect.width * PT_TO_MM:.1f} × {out_page.rect.height * PT_TO_MM:.1f} میلی‌متر"
+            ),
+            use_container_width=True,
+        )
+    out_doc.close()
+
+    safe_name = output_filename.strip() or "digikala_labels_50mm.pdf"
+    if not safe_name.lower().endswith(".pdf"):
+        safe_name += ".pdf"
+    st.download_button(
+        "دانلود PDF تک‌ستونه",
+        data=output_bytes,
+        file_name=safe_name,
+        mime="application/pdf",
+        key="download_output",
+    )
+elif output_bytes:
+    st.info("تغییرات جدید اعمال شده است؛ برای به‌روزرسانی خروجی دوباره «ساخت پیش‌نمایش خروجی» را بزنید.")
 
 document.close()
