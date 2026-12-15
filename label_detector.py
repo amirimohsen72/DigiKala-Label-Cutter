@@ -61,6 +61,9 @@ class LabelRect:
     y0: float = 0.0
     x1: float = 0.0
     y1: float = 0.0
+    label_id: str = ""       # شناسهٔ ثابت داخلی (فاز ۳)؛ مستقل از شمارهٔ نمایشی
+    manual: bool = False     # True یعنی کاربر دستی اضافه کرده است
+    edited: bool = False     # True یعنی نسبت به تشخیص خودکار تغییر کرده است
     confident: bool = True
     reasons: list[str] = field(default_factory=list)  # دلیل‌های نامطمئن‌بودن (فارسی)
     text_count: int = 0
@@ -96,6 +99,9 @@ class LabelRect:
             "y1": round(self.y1, 2),
             "width_mm": self.width_mm,
             "height_mm": self.height_mm,
+            "label_id": self.label_id,
+            "manual": self.manual,
+            "edited": self.edited,
             "confident": self.confident,
             "reasons": list(self.reasons),
             "text_count": self.text_count,

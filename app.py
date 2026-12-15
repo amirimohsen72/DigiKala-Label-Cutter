@@ -1,21 +1,38 @@
 """
-app.py — رابط کاربری برنامه Smart Label Cutter (فاز ۱)
+app.py — رابط کاربری برنامه Smart Label Cutter (فازهای ۱ تا ۳)
 
-فاز ۱ فقط شامل این موارد است:
-- انتخاب و بارگذاری فایل PDF لیبل‌های دیجی‌کالا
-- نمایش تعداد کل صفحات
-- نمایش ابعاد هر صفحه بر حسب میلی‌متر
-- انتخاب صفحه و نمایش آن به‌صورت تصویر
-- پیام خطای فارسی برای فایل خراب / نامعتبر / رمزدار
-
-تشخیص لیبل، برش و خروجی تک‌ستونه در فازهای بعدی اضافه می‌شود.
+فاز ۱: خواندن و نمایش PDF
+فاز ۲: تشخیص خودکار محدودهٔ لیبل‌ها
+فاز ۳: ویرایش دستی محدوده‌ها (جابه‌جایی، تغییر اندازه با ماوس/لمس،
+افزودن و حذف، بازنشانی) و تأیید هر صفحه — بدون برش یا خروجی.
+مختصات همیشه در سیستم اصلی PDF و بر حسب Point نگه داشته می‌شوند.
 """
+
+import base64
+import hashlib
 
 import streamlit as st
 
-from pdf_reader import PdfError, get_all_page_sizes_mm, get_page_count, open_pdf, page_size_mm
+from pdf_reader import PdfError, get_all_page_sizes_mm, get_page_count, open_pdf, render_page_to_png
 from label_detector import detect_labels
-from preview import render_page_with_boxes
+from label_editor import (
+    PT_TO_MM,
+    add_manual_label,
+    clamp_rect,
+    clone_labels,
+    delete_label,
+    ensure_label_ids,
+    find_label,
+    find_overlapping_pairs,
+    mark_edited,
+    move_label,
+    renumber,
+    reset_all,
+    reset_label,
+    reset_page,
+    set_rect,
+)
+from label_box_editor import label_box_editor
 
 # ---------------------------------------------------------------------------
 # تنظیمات صفحه و راست‌چین (RTL) کردن رابط کاربری
@@ -56,7 +73,7 @@ st.markdown(
 # ---------------------------------------------------------------------------
 st.title("🏷️ برش‌دهنده هوشمند لیبل دیجی‌کالا")
 st.caption(
-    "فاز ۲: تشخیص خودکار محدودهٔ لیبل‌های PDF و نمایش پیش‌نمایش کادردار. "
+    "فاز ۳: بررسی و ویرایش دستی محدودهٔ لیبل‌ها و تأیید هر صفحه. "
     "برش و خروجی در فازهای بعدی اضافه می‌شود."
 )
 
@@ -87,24 +104,56 @@ except Exception:
 
 page_count = get_page_count(document)
 all_sizes = get_all_page_sizes_mm(document)
-labels = detect_labels(document)
+
+# ---------------------------------------------------------------------------
+# وضعیت ویرایش (فاز ۳): تشخیص اولیه جدا از نسخهٔ کاری نگه داشته می‌شود.
+# کلید = اثرانگشت محتوای فایل؛ با فایل جدید، وضعیت تازه ساخته می‌شود.
+# ---------------------------------------------------------------------------
+file_key = hashlib.sha256(uploaded_file.getvalue()).hexdigest()
+if st.session_state.get("editor_file_key") != file_key:
+    detected = ensure_label_ids(clone_labels(detect_labels(document)))
+    renumber(detected)
+    st.session_state["editor_file_key"] = file_key
+    st.session_state["original_labels"] = detected
+    st.session_state["working_labels"] = clone_labels(detected)
+    st.session_state["selected_label_id"] = detected[0].label_id if detected else ""
+    st.session_state["approved_pages"] = set()
+    st.session_state["last_component_event"] = None
+
+original_labels = st.session_state["original_labels"]
+working_labels: list = st.session_state["working_labels"]
+approved_pages: set = st.session_state["approved_pages"]
+
+
+def page_size_pt(idx: int) -> tuple[float, float]:
+    rect = document.load_page(idx).rect
+    return rect.width, rect.height
+
+
+def touch_page(page_index: int) -> None:
+    """هر ویرایش، تأیید قبلی همان صفحه را باطل می‌کند."""
+    approved_pages.discard(page_index)
+    st.session_state["working_labels"] = working_labels
+
+
 labels_by_page: dict[int, list] = {}
-for label in labels:
+for label in working_labels:
     labels_by_page.setdefault(label.page_index, []).append(label)
-uncertain_labels = [label for label in labels if not label.confident]
+uncertain_labels = [label for label in working_labels if not label.confident]
+overlapping_pairs = find_overlapping_pairs(working_labels)
 
 st.success(f"فایل «{uploaded_file.name}» با موفقیت خوانده شد.")
 
-# ---------------------------------------------------------------------------
-# اطلاعات کلی فایل: نام، تعداد صفحات و ابعاد همه صفحات
-# ---------------------------------------------------------------------------
-col1, col2, col3 = st.columns(3)
+col1, col2, col3, col4 = st.columns(4)
 with col1:
     st.metric(label="تعداد کل صفحات", value=f"{page_count} صفحه")
 with col2:
-    st.metric(label="تعداد کل لیبل‌های شناسایی‌شده", value=f"{len(labels)} لیبل")
+    st.metric(label="تعداد کل لیبل‌ها", value=f"{len(working_labels)} لیبل")
 with col3:
-    st.metric(label="تشخیص‌های نامطمئن", value=f"{len(uncertain_labels)} مورد")
+    approved_count = sum(1 for i in range(page_count) if i in approved_pages)
+    st.metric(label="صفحات تأییدشده", value=f"{approved_count} از {page_count}")
+with col4:
+    st.metric(label="لیبل‌های ویرایش‌شده/دستی", value=f"{sum(1 for lb in working_labels if lb.edited)} مورد")
 
 st.subheader("ابعاد صفحات (میلی‌متر)")
 st.table(
@@ -128,51 +177,207 @@ selected_page_number = st.selectbox(
 # شماره صفحه در PyMuPDF از صفر شروع می‌شود، ولی برای کاربر از ۱ نشان می‌دهیم.
 page_index = selected_page_number - 1
 page = document.load_page(page_index)
-width_mm, height_mm = page_size_mm(page)
+page_w_pt, page_h_pt = page_size_pt(page_index)
+width_mm, height_mm = page_w_pt * PT_TO_MM, page_h_pt * PT_TO_MM
 
+page_status = "تأیید شده ✅" if page_index in approved_pages else "نیازمند بررسی"
 st.write(
-    f"صفحه {selected_page_number}: عرض {width_mm} میلی‌متر × ارتفاع {height_mm} میلی‌متر"
+    f"صفحه {selected_page_number}: عرض {width_mm:.1f} میلی‌متر × ارتفاع {height_mm:.1f} میلی‌متر — وضعیت: {page_status}"
 )
 
 page_labels = labels_by_page.get(page_index, [])
-st.write(f"تعداد لیبل‌های شناسایی‌شده در این صفحه: {len(page_labels)} لیبل")
+st.write(f"تعداد لیبل‌های این صفحه: {len(page_labels)} لیبل")
 
+# انتخاب لیبل از فهرست صفحه؛ انتخاب روی تصویر هم همین وضعیت را عوض می‌کند.
 if page_labels:
-    preview_png = render_page_with_boxes(page, page_labels, zoom=2.0)
-    st.image(
-        preview_png,
-        caption=(
-            f"پیش‌نمایش تشخیص — صفحه {selected_page_number} از {page_count}؛ "
-            "کادر قرمز = مطمئن، کادر نارنجی خط‌چین = نامطمئن"
+    options = [""] + [lb.label_id for lb in page_labels]
+    labels_text = {lb.label_id: f"لیبل {lb.index_in_page} — صفحه {lb.page_number}" for lb in page_labels}
+    current_selection = st.session_state.get("selected_label_id", "")
+    if current_selection not in options:
+        current_selection = page_labels[0].label_id
+    picked = st.selectbox(
+        "لیبل موردنظر برای ویرایش را انتخاب کنید:",
+        options=options,
+        index=options.index(current_selection),
+        format_func=lambda lid: labels_text.get(lid, "بدون انتخاب"),
+        key=f"label_picker_{page_index}",
+        on_change=lambda pid=page_index: st.session_state.__setitem__(
+            "selected_label_id", st.session_state.get(f"label_picker_{pid}", "")
         ),
-        use_container_width=True,
     )
+    selected_id = picked or current_selection
+    st.session_state["selected_label_id"] = selected_id
 else:
-    st.warning("در این صفحه هیچ لیبلی شناسایی نشد.")
+    selected_id = ""
+    st.info("در این صفحه هنوز لیبلی وجود ندارد؛ با دکمهٔ «افزودن محدودهٔ دستی» داخل ویرایشگر یکی بسازید.")
 
-st.subheader("گزارش محدوده‌های تشخیص‌داده‌شده")
-if labels:
+# ---------------------------------------------------------------------------
+# ویرایشگر کادر با ماوس/لمس — مختصات نسبی ۰..۱، مستقل از اندازهٔ تصویر
+# ---------------------------------------------------------------------------
+plain_png = render_page_to_png(page, zoom=2.0)
+image_data_url = "data:image/png;base64," + base64.b64encode(plain_png).decode("ascii")
+editor_boxes = [
+    {
+        "id": lb.label_id,
+        "label": lb.index_in_page,
+        "confident": lb.confident,
+        "x0": lb.x0 / page_w_pt,
+        "y0": lb.y0 / page_h_pt,
+        "x1": lb.x1 / page_w_pt,
+        "y1": lb.y1 / page_h_pt,
+    }
+    for lb in page_labels
+]
+event = label_box_editor(
+    image_data_url=image_data_url,
+    boxes=editor_boxes,
+    selected_id=selected_id if selected_id in [lb.label_id for lb in page_labels] else "",
+    page_width=page_w_pt,
+    page_height=page_h_pt,
+    key=f"box_editor_{page_index}_{file_key}",
+)
+
+# پردازش رویداد کامپوننت فقط وقتی واقعاً جدید است (جلوگیری از حلقهٔ تکرار)
+if event and event != st.session_state.get("last_component_event"):
+    st.session_state["last_component_event"] = event
+    etype = event.get("type")
+    if etype == "select":
+        sid = event.get("selectedId") or ""
+        if find_label(working_labels, sid) is not None:
+            st.session_state["selected_label_id"] = sid
+            st.rerun()
+    elif etype == "boxes":
+        changed = False
+        for item in event.get("boxes", []):
+            lb = find_label(working_labels, item.get("id", ""))
+            if lb is None:
+                continue
+            set_rect(
+                lb,
+                float(item["x0"]) * page_w_pt,
+                float(item["y0"]) * page_h_pt,
+                float(item["x1"]) * page_w_pt,
+                float(item["y1"]) * page_h_pt,
+                page_w_pt, page_h_pt,
+            )
+            changed = True
+        if event.get("selectedId"):
+            st.session_state["selected_label_id"] = event["selectedId"]
+        if changed:
+            touch_page(page_index)
+            renumber(working_labels)
+            st.rerun()
+    elif etype == "create":
+        new_label = add_manual_label(
+            working_labels, page_index,
+            float(event["x0"]) * page_w_pt,
+            float(event["y0"]) * page_h_pt,
+            float(event["x1"]) * page_w_pt,
+            float(event["y1"]) * page_h_pt,
+            page_w_pt, page_h_pt,
+        )
+        st.session_state["selected_label_id"] = new_label.label_id
+        touch_page(page_index)
+        st.rerun()
+
+selected_label = find_label(working_labels, st.session_state.get("selected_label_id", ""))
+
+# ---------------------------------------------------------------------------
+# کنترل‌های عددی و دکمه‌ای لیبل انتخاب‌شده (مسیر مطمئن برای همه کاربران)
+# ---------------------------------------------------------------------------
+st.subheader("ویرایش لیبل انتخاب‌شده")
+if selected_label is not None:
+    origin_text = "دستی (افزوده‌شده توسط شما)" if selected_label.manual else (
+        "ویرایش‌شده نسبت به تشخیص خودکار" if selected_label.edited else "تشخیص خودکار"
+    )
+    st.write(
+        f"لیبل {selected_label.index_in_page} در صفحهٔ {selected_label.page_number} — {origin_text} — "
+        f"عرض {selected_label.width_mm:.2f} × ارتفاع {selected_label.height_mm:.2f} میلی‌متر"
+    )
+
+    step_mm = st.selectbox("مقدار جابه‌جایی هر کلیک (میلی‌متر):", options=[1.0, 2.0, 5.0, 10.0], index=2)
+    step_pt = step_mm / PT_TO_MM
+    mv1, mv2, mv3, mv4 = st.columns(4)
+    moves = {"⬆ بالا": (0.0, -step_pt), "⬇ پایین": (0.0, step_pt), "⬅ چپ": (-step_pt, 0.0), "➡ راست": (step_pt, 0.0)}
+    for col, (caption, (dx, dy)) in zip([mv1, mv2, mv3, mv4], moves.items()):
+        if col.button(caption, key=f"move_{caption}"):
+            move_label(selected_label, dx, dy, page_w_pt, page_h_pt)
+            touch_page(page_index)
+            renumber(working_labels)
+            st.rerun()
+
+    in1, in2, in3, in4 = st.columns(4)
+    nx0 = in1.number_input("X شروع (میلی‌متر)", value=selected_label.x0 * PT_TO_MM, step=0.5)
+    ny0 = in2.number_input("Y شروع (میلی‌متر)", value=selected_label.y0 * PT_TO_MM, step=0.5)
+    nw = in3.number_input("عرض (میلی‌متر)", value=selected_label.width_mm, step=0.5, min_value=1.0)
+    nh = in4.number_input("ارتفاع (میلی‌متر)", value=selected_label.height_mm, step=0.5, min_value=1.0)
+    if st.button("اعمال مختصات عددی", key="apply_numeric"):
+        set_rect(selected_label, nx0 / PT_TO_MM, ny0 / PT_TO_MM, (nx0 + nw) / PT_TO_MM, (ny0 + nh) / PT_TO_MM, page_w_pt, page_h_pt)
+        touch_page(page_index)
+        renumber(working_labels)
+        st.rerun()
+
+    act1, act2, act3 = st.columns(3)
+    if act1.button("بازنشانی این لیبل به تشخیص خودکار", key="reset_one"):
+        if reset_label(working_labels, original_labels, selected_label.label_id):
+            touch_page(page_index)
+            st.rerun()
+    if act2.button("حذف این لیبل", key="delete_one"):
+        if delete_label(working_labels, selected_label.label_id):
+            remaining = [lb for lb in page_labels if lb.label_id != selected_label.label_id]
+            st.session_state["selected_label_id"] = remaining[0].label_id if remaining else ""
+            touch_page(page_index)
+            st.rerun()
+    if act3.button("بازنشانی همهٔ لیبل‌های این صفحه", key="reset_page_btn"):
+        st.session_state["working_labels"] = reset_page(working_labels, original_labels, page_index)
+        touch_page(page_index)
+        st.rerun()
+else:
+    st.info("لیبلی انتخاب نشده است؛ روی یک کادر در تصویر کلیک کنید یا از فهرست بالا انتخاب کنید.")
+
+st.subheader("تأیید و بازگشت")
+ap1, ap2, ap3 = st.columns(3)
+if ap1.button(f"تأیید نهایی صفحهٔ {selected_page_number}", key="approve_page"):
+    approved_pages.add(page_index)
+    st.rerun()
+if ap2.button("لغو تأیید صفحه", key="unapprove_page"):
+    approved_pages.discard(page_index)
+    st.rerun()
+if ap3.button("بازگرداندن کل فایل به تشخیص اولیه", key="reset_all_btn"):
+    st.session_state["working_labels"] = reset_all(original_labels)
+    approved_pages.clear()
+    st.rerun()
+
+if overlapping_pairs:
+    pairs_text = "، ".join(
+        f"لیبل {a.index_in_page} و {b.index_in_page} در صفحهٔ {a.page_number}" for a, b in overlapping_pairs
+    )
+    st.warning(f"هم‌پوشانی بین کادرها دیده شد: {pairs_text}. این محدوده‌ها را پیش از تأیید بررسی کنید.")
+if uncertain_labels:
+    st.warning(
+        f"{len(uncertain_labels)} محدودهٔ نامطمئن/دستی وجود دارد؛ "
+        "این موارد با کادر نارنجی خط‌چین مشخص شده‌اند."
+    )
+
+st.subheader("گزارش محدوده‌ها")
+if working_labels:
     st.table(
         [
             {
                 "شماره کل": label.global_index,
                 "صفحه": label.page_number,
+                "وضعیت صفحه": "تأیید شده" if label.page_index in approved_pages else "نیازمند بررسی",
                 "شماره در صفحه": label.index_in_page,
                 "عرض (میلی‌متر)": label.width_mm,
                 "ارتفاع (میلی‌متر)": label.height_mm,
-                "وضعیت": "مطمئن" if label.confident else "نامطمئن",
+                "منبع": "دستی" if label.manual else ("ویرایش‌شده" if label.edited else "تشخیص خودکار"),
+                "اطمینان": "مطمئن" if label.confident else "نامطمئن",
                 "علت اطمینان کم": "؛ ".join(label.reasons),
             }
-            for label in labels
+            for label in working_labels
         ]
     )
 else:
-    st.info("در کل فایل هیچ محدودهٔ لیبلی شناسایی نشد.")
-
-if uncertain_labels:
-    st.warning(
-        f"{len(uncertain_labels)} تشخیص نامطمئن وجود دارد؛ "
-        "این موارد با کادر نارنجی خط‌چین مشخص شده‌اند و نباید بدون بررسی قطعی فرض شوند."
-    )
+    st.info("در کل فایل هیچ محدودهٔ لیبلی وجود ندارد.")
 
 document.close()
