@@ -1,4 +1,4 @@
-﻿// ویرایشگر کادرهای لیبل برای Streamlit - مختصات نسبی 0..1 (مستقل از اندازه تصویر)
+// ویرایشگر کادرهای لیبل برای Streamlit - مختصات نسبی 0..1 (مستقل از اندازه تصویر)
 (function () {
   "use strict";
   var overlay = document.getElementById("overlay");

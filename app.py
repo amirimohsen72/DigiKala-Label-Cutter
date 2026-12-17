@@ -1,12 +1,16 @@
 """
-app.py — رابط کاربری برنامه Smart Label Cutter (فازهای ۱ تا ۴)
+app.py — رابط کاربری برنامه Smart Label Cutter (فازهای ۱ تا ۶)
 
 فاز ۱: خواندن و نمایش PDF
 فاز ۲: تشخیص خودکار محدودهٔ لیبل‌ها
 فاز ۳: ویرایش دستی محدوده‌ها و تأیید هر صفحه
 فاز ۴: برش برداری لیبل‌های تأییدشده و ساخت PDF تک‌ستونه با
-پیش‌نمایش و دانلود. مختصات همیشه در سیستم اصلی PDF و بر حسب
-Point نگه داشته می‌شوند و فایل اصلی هرگز تغییر نمی‌کند.
+پیش‌نمایش و دانلود.
+فاز ۵: تولید PNG هر لیبل در DPI انتخابی و دانلود گروهی ZIP.
+فاز ۶: ساخت تصویر پیوسته (Continuous Strip) از تمام لیبل‌های تأییدشده.
+
+مختصات همیشه در سیستم اصلی PDF و بر حسب Point نگه داشته می‌شوند
+و فایل اصلی هرگز تغییر نمی‌کند.
 """
 
 import base64
@@ -35,6 +39,9 @@ from label_editor import (
 )
 from label_box_editor import label_box_editor
 from pdf_output import OutputError, OutputSettings, build_single_column_pdf
+from png_export import DEFAULT_DPI, DEFAULT_ZIP_NAME, SUPPORTED_DPIS, build_label_pngs, build_zip
+from strip_export import DEFAULT_STRIP_DPI, DEFAULT_STRIP_NAME, SUPPORTED_DPIS as STRIP_SUPPORTED_DPIS, build_continuous_strip, create_preview
+from preview import render_page_with_boxes
 
 # ---------------------------------------------------------------------------
 # تنظیمات صفحه و راست‌چین (RTL) کردن رابط کاربری
@@ -75,8 +82,8 @@ st.markdown(
 # ---------------------------------------------------------------------------
 st.title("🏷️ برش‌دهنده هوشمند لیبل دیجی‌کالا")
 st.caption(
-    "فاز ۴: برش لیبل‌های تأییدشده و ساخت PDF تک‌ستونه. "
-    "ابتدا محدوده‌ها را ویرایش و هر صفحه را تأیید کنید."
+    "فاز ۶: ساخت تصویر پیوسته (Continuous Strip) از لیبل‌های تأییدشده؛ "
+    "خروجی‌های PNG، ZIP و PDF فازهای قبل همچنان قابل دانلود هستند."
 )
 
 # ---------------------------------------------------------------------------
@@ -487,5 +494,177 @@ if output_bytes and st.session_state.get("output_settings_key") == settings_key:
     )
 elif output_bytes:
     st.info("تغییرات جدید اعمال شده است؛ برای به‌روزرسانی خروجی دوباره «ساخت پیش‌نمایش خروجی» را بزنید.")
+
+# ---------------------------------------------------------------------------
+# فاز ۵: خروجی PNG و ZIP
+# فقط لیبل‌های صفحاتی که تأیید شده‌اند پردازش می‌شوند.
+# ---------------------------------------------------------------------------
+st.subheader("خروجی PNG و ZIP")
+
+if approved_labels:
+    st.success(f"{len(approved_labels)} لیبل تأییدشده برای تولید PNG آماده است.")
+else:
+    st.warning("هیچ صفحه‌ای تأیید نشده است؛ برای تولید PNG ابتدا صفحات را تأیید کنید.")
+
+png_dpi = st.selectbox(
+    "DPI تصویر:", options=SUPPORTED_DPIS, index=SUPPORTED_DPIS.index(DEFAULT_DPI)
+)
+png_zip_name = st.text_input("نام فایل ZIP:", value=DEFAULT_ZIP_NAME)
+
+png_settings_key = (
+    file_key,
+    output_settings.page_width_mm,
+    output_settings.auto_height,
+    output_settings.page_height_mm,
+    output_settings.margin_left_mm,
+    output_settings.margin_right_mm,
+    output_settings.margin_top_mm,
+    output_settings.margin_bottom_mm,
+    output_settings.extra_padding_mm,
+    tuple(sorted(approved_pages)),
+    tuple((lb.label_id, lb.x0, lb.y0, lb.x1, lb.y1) for lb in approved_labels),
+    png_dpi,
+)
+
+if st.button("ساخت تصاویر PNG", key="build_png", disabled=not approved_labels):
+    try:
+        st.session_state["png_images"] = build_label_pngs(
+            document, approved_labels, output_settings, png_dpi
+        )
+        st.session_state["png_settings_key"] = png_settings_key
+        st.rerun()
+    except Exception as exc:
+        st.error(f"خطا در ساخت تصاویر PNG: {exc}")
+
+png_images = st.session_state.get("png_images")
+if png_images and st.session_state.get("png_settings_key") == png_settings_key:
+    ok_count = sum(1 for img in png_images if img.ok)
+    err_count = len(png_images) - ok_count
+    st.write(f"تعداد تصاویر ساخته‌شده: {ok_count} از {len(png_images)} (خطا: {err_count})")
+
+    if err_count:
+        st.warning("بعضی تصاویر با خطا مواجه شدند:")
+        for img in png_images:
+            if not img.ok:
+                st.caption(f"❌ {img.filename}: {img.error}")
+
+    if ok_count:
+        # پیش‌نمایش تصاویر
+        out_page_number = st.selectbox(
+            "تصویر برای پیش‌نمایش:",
+            options=list(range(1, ok_count + 1)),
+            format_func=lambda n: f"تصویر {n} از {ok_count}",
+            key="png_page_picker",
+        )
+        # پیدا کردن nامین تصویر موفق
+        idx = 0
+        for i, img in enumerate(png_images):
+            if img.ok:
+                idx += 1
+                if idx == out_page_number:
+                    st.image(
+                        img.png_bytes,
+                        caption=(
+                            f"تصویر {img.filename} — "
+                            f"{img.width_px}×{img.height_px} پیکسل "
+                            f"({img.width_px / png_dpi * 25.4:.1f}×{img.height_px / png_dpi * 25.4:.1f} میلی‌متر در {png_dpi} DPI)"
+                        ),
+                        use_container_width=True,
+                    )
+                    break
+
+        # ساخت و دانلود ZIP
+        if st.button("ساخت و دانلود ZIP", key="build_zip"):
+            zip_bytes = build_zip(png_images)
+            safe_zip = png_zip_name.strip() or DEFAULT_ZIP_NAME
+            if not safe_zip.lower().endswith(".zip"):
+                safe_zip += ".zip"
+            st.download_button(
+                "دانلود ZIP",
+                data=zip_bytes,
+                file_name=safe_zip,
+                mime="application/zip",
+                key="download_zip",
+            )
+
+# ---------------------------------------------------------------------------
+# فاز ۶: تصویر پیوسته (Continuous Strip)
+# تمام لیبل‌های تأییدشده در یک تصویر بلند پیوسته
+# ---------------------------------------------------------------------------
+st.subheader("تصویر پیوسته لیبل‌ها (Continuous Strip)")
+
+if approved_labels:
+    st.success(f"{len(approved_labels)} لیبل تأییدشده برای تصویر پیوسته آماده است.")
+else:
+    st.warning("هیچ صفحه‌ای تأیید نشده است؛ برای ساخت تصویر پیوسته ابتدا صفحات را تأیید کنید.")
+
+col1, col2 = st.columns(2)
+strip_dpi = col1.selectbox(
+    "DPI تصویر پیوسته:", options=STRIP_SUPPORTED_DPIS, index=STRIP_SUPPORTED_DPIS.index(DEFAULT_STRIP_DPI)
+)
+gap_mm = col2.number_input(
+    "فاصله بین لیبل‌ها (میلی‌متر):", min_value=0.0, max_value=20.0, value=2.0, step=0.5
+)
+strip_filename = st.text_input("نام فایل خروجی:", value=DEFAULT_STRIP_NAME)
+
+# کلید کش شامل تمام متغیرهای تأثیرگذار
+strip_settings_key = (
+    file_key,
+    output_settings.page_width_mm,
+    output_settings.auto_height,
+    output_settings.page_height_mm,
+    output_settings.margin_left_mm,
+    output_settings.margin_right_mm,
+    output_settings.margin_top_mm,
+    output_settings.margin_bottom_mm,
+    output_settings.extra_padding_mm,
+    tuple(sorted(approved_pages)),
+    tuple((lb.label_id, lb.x0, lb.y0, lb.x1, lb.y1) for lb in approved_labels),
+    strip_dpi,
+    gap_mm,
+)
+
+if st.button("ساخت تصویر پیوسته", key="build_strip", disabled=not approved_labels):
+    try:
+        st.session_state["strip_result"] = build_continuous_strip(
+            document, approved_labels, output_settings, strip_dpi, gap_mm
+        )
+        st.session_state["strip_settings_key"] = strip_settings_key
+        st.rerun()
+    except Exception as exc:
+        st.error(f"خطا در ساخت تصویر پیوسته: {exc}")
+
+strip_result = st.session_state.get("strip_result")
+if strip_result and st.session_state.get("strip_settings_key") == strip_settings_key:
+    if strip_result.ok:
+        st.write(f"تعداد لیبل‌ها: {strip_result.label_count}")
+        st.write(f"ابعاد: {strip_result.width_px}×{strip_result.height_px} پیکسل "
+                 f"({strip_result.width_mm:.1f}×{strip_result.height_mm:.1f} میلی‌متر در {strip_result.dpi} DPI)")
+        st.write(f"فاصله بین لیبل‌ها: {strip_result.gap_mm} میلی‌متر")
+        
+        if strip_result.warning:
+            st.warning(strip_result.warning)
+        
+        # پیش‌نمایش کوچک برای UI، فایل اصلی برای دانلود
+        preview_bytes = create_preview(strip_result.png_bytes, max_dim_px=1200)
+        st.image(
+            preview_bytes,
+            caption=f"پیش‌نمایش تصویر پیوسته {strip_result.label_count} لیبل — "
+                    f"{strip_result.width_mm:.1f}×{strip_result.height_mm:.1f} میلی‌متر",
+            use_container_width=True,
+        )
+        
+        safe_name = strip_filename.strip() or DEFAULT_STRIP_NAME
+        if not safe_name.lower().endswith(".png"):
+            safe_name += ".png"
+        st.download_button(
+            "دانلود تصویر پیوسته (کیفیت اصلی)",
+            data=strip_result.png_bytes,
+            file_name=safe_name,
+            mime="image/png",
+            key="download_strip",
+        )
+    else:
+        st.error(f"خطا در ساخت تصویر پیوسته: {strip_result.error}")
 
 document.close()
